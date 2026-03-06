@@ -22,6 +22,7 @@ import warnings
 warnings.filterwarnings("ignore")
 
 import json
+import subprocess
 import torch
 import av
 import numpy as np
@@ -433,55 +434,51 @@ class EndToEndEvaluator:
 
     def extract_frames_at_fps(self, video_path: str) -> Tuple[List[Image.Image], List[int], float]:
         """
-        Extract frames at target FPS (default 1fps) using PyAV seek.
+        Extract frames at target FPS using ffmpeg-CPU subprocess pipe (sequential decode).
+
+        Benchmark: ffmpeg-CPU ~44 fps vs PyAV seek-per-frame ~7 fps for sequential 1fps 1080p.
+        For a 600s video at 1fps: ~13s (ffmpeg-CPU) vs ~81s (PyAV seek).
 
         Returns:
             frames: List of PIL Images
             offsets: List of frame indices in original video
             video_fps: Original video FPS
         """
+        # Step 1: Read video metadata from header only (no decoding)
         container = av.open(video_path)
         stream = container.streams.video[0]
         video_fps = float(stream.average_rate) if stream.average_rate else 30.0
-        time_base = stream.time_base
-
-        # Get total frames
-        total_frames = stream.frames
-        if not total_frames and stream.duration and time_base:
-            total_frames = int(float(stream.duration * time_base) * video_fps)
-        if not total_frames:
-            # Fallback: decode all to count
-            total_frames = 0
-            for _ in container.decode(stream):
-                total_frames += 1
-            container.close()
-            container = av.open(video_path)
-            stream = container.streams.video[0]
-            time_base = stream.time_base
-
-        # Calculate sample interval for target FPS
-        sample_interval = max(1, int(video_fps / self.target_fps))
-        offsets = list(range(0, total_frames, sample_interval))
-
-        # Extract frames using seek
-        frames = []
-        valid_offsets = []
-        for offset in offsets:
-            try:
-                target_sec = offset / video_fps
-                ts = int(target_sec / time_base)
-                container.seek(ts, stream=stream)
-                for frame in container.decode(stream):
-                    frames.append(frame.to_image())  # Direct PIL Image
-                    valid_offsets.append(offset)
-                    break
-            except Exception:
-                if frames:
-                    frames.append(frames[-1].copy())
-                    valid_offsets.append(offset)
-
+        width = stream.width
+        height = stream.height
         container.close()
-        return frames, valid_offsets, video_fps
+
+        sample_interval = max(1, int(round(video_fps / self.target_fps)))
+
+        # Step 2: ffmpeg-CPU pipe — sequential decode with fps filter (~44fps benchmark)
+        cmd = [
+            'ffmpeg', '-i', video_path,
+            '-vf', f'fps={self.target_fps}',
+            '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        frame_size = width * height * 3
+
+        frames = []
+        offsets = []
+        frame_idx = 0
+        while True:
+            raw = proc.stdout.read(frame_size)
+            if len(raw) < frame_size:
+                break
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 3)
+            frames.append(Image.fromarray(arr))
+            offsets.append(frame_idx * sample_interval)
+            frame_idx += 1
+
+        proc.stdout.close()
+        proc.wait()
+
+        return frames, offsets, video_fps
 
     def extract_frames_by_indices(self, video_path: str, frame_indices: List[int]) -> List[Image.Image]:
         """Extract specific frames by indices using PyAV seek."""
@@ -801,7 +798,16 @@ class EndToEndEvaluator:
             # Step 6: Extract answer options and compare
             valid_options = [chr(ord('A') + i) for i in range(len(candidates))]
             pred_option = extract_answer_option(prediction, valid_options)
-            gt_option = extract_answer_option(ground_truth, valid_options)
+            # Ground truth may be text (e.g. "Yellow") or a letter (e.g. "A").
+            # First try to match against candidates list, then fall back to letter extraction.
+            gt_option = None
+            if candidates:
+                for i, cand in enumerate(candidates):
+                    if ground_truth.strip().lower() == cand.strip().lower():
+                        gt_option = chr(ord('A') + i)
+                        break
+            if gt_option is None:
+                gt_option = extract_answer_option(ground_truth, valid_options)
 
             correct = (pred_option == gt_option) if (pred_option and gt_option) else False
 

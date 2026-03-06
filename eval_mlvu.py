@@ -424,6 +424,12 @@ def parse_args():
         default=None,
         help="Limit number of samples for testing"
     )
+    parser.add_argument(
+        "--start-idx",
+        type=int,
+        default=0,
+        help="Start index into dataset (for parallel evaluation across GPUs)"
+    )
 
     return parser.parse_args()
 
@@ -460,6 +466,12 @@ def main():
         raise ValueError(f"Unknown dataset: {args.dataset}")
 
     print(dataset)
+
+    # Slice dataset for parallel evaluation
+    if args.start_idx > 0:
+        if hasattr(dataset, 'data_list'):
+            dataset.data_list = dataset.data_list[args.start_idx:]
+            print(f"Parallel shard: starting from index {args.start_idx}, {len(dataset.data_list)} samples remaining")
 
     # Initialize evaluator
     evaluator = ScoutSamplerEvaluator(

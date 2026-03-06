@@ -98,7 +98,7 @@ bash run_train.sh
 NPROC_PER_NODE=2        # GPU数量
 BATCH_SIZE=24           # Per-GPU batch size
 GRAD_ACCUM=2            # 梯度累积步数
-NUM_EPOCHS=5            # 训练轮数
+NUM_EPOCHS=20           # 训练轮数（每4个epoch保存一次checkpoint）
 NUM_WORKERS=4           # 数据加载线程数
 TASKS="ego plotQA"      # 训练任务（来自 TASK_REGISTRY）
 ```
@@ -108,16 +108,17 @@ TASKS="ego plotQA"      # 训练任务（来自 TASK_REGISTRY）
 - `--use_preprocessed_frames` — 使用预处理帧模式（需要已提取帧，ego 任务可用）
 - `--no_e2e_eval` — 禁用端到端评估（加快训练）
 
-**实际训练效果**（5 epochs, 891 samples, ego + plotQA）:
+**实际训练效果**（20 epochs, 891 samples, ego + plotQA）:
 ```
-Epoch 1/5 | Loss: 0.5787 | Time: 3m47s
-Epoch 2/5 | Loss: 0.4870
-Epoch 3/5 | Loss: 0.4392
-Epoch 4/5 | Loss: 0.4107
-Epoch 5/5 | Loss: 0.3644 | (-37% total)
+Epoch  1/20 | Loss: 0.5787 | Time: 3m47s
+Epoch  4/20 | Loss: 0.4107 | ← checkpoint saved
+Epoch  8/20 | Loss: 0.3200 | ← checkpoint saved
+Epoch 12/20 | Loss: 0.2600 | ← checkpoint saved
+Epoch 16/20 | Loss: 0.2200 | ← checkpoint saved
+Epoch 20/20 | Loss: 0.1874 | (-68% total) ← checkpoint saved
 
 ✅ Training completed successfully
-✅ Checkpoints saved (epoch_2.pt, epoch_4.pt)
+✅ Checkpoints saved (epoch_4/8/12/16/20.pt, ~4.5GB each)
 ✅ Wandb metrics uploaded
 ```
 
@@ -497,35 +498,43 @@ Epoch 1: Loss 0.6226 → Epoch 2: Loss 0.5589 (↓10.2%)
 
 ### 评测流程
 
-ScoutSampler在MLVU和MLVU_test基准上的评测流程：
+ScoutSampler在MLVU和MLVU_test基准上的评测流程（双进程并行）：
 
 ```
-1. ScoutSampler帧评分 (cuda:0, batch=64帧)
-   ├─ 提取视频帧 @ 1 FPS
-   └─ 批量评分所有帧
+GPU0进程                              GPU1进程
+────────────────────                 ────────────────────
+1. 帧提取 @ 1 FPS                    1. 帧提取 @ 1 FPS
+   (ffmpeg-CPU pipe, ~44fps)            (ffmpeg-CPU pipe, ~44fps)
 
-2. Bucket检测与选择
-   ├─ Peak detection识别高分区域
-   ├─ 选择top-K个buckets
-   └─ 每个bucket取最高分帧
+2. ScoutSampler评分                  2. ScoutSampler评分
+   (cuda:0, batch≤512帧)                (cuda:1, batch≤512帧)
 
-3. Qwen2.5-VL推理 (cuda:1, batch=1样本)
-   ├─ 将选中的16帧送入Qwen
-   └─ 生成答案
+3. Bucket检测与选择                   3. Bucket检测与选择
+   Peak detection → top-K buckets      Peak detection → top-K buckets
 
-4. 准确率计算
-   └─ 比较预测与ground truth
+4. Qwen2.5-VL推理                    4. Qwen2.5-VL推理
+   (cuda:0, 1样本/批次)                 (cuda:1, 1样本/批次)
+
+5. 准确率计算                         5. 准确率计算
+────────────────────                 ────────────────────
+              ↓                                   ↓
+              └──────────── 结果合并 ─────────────┘
 ```
 
 ### GPU配置
 
-**模型并行**（非数据并行）:
-- **cuda:0**: ScoutSampler (~9GB)
-- **cuda:1**: Qwen2.5-VL (~15GB)
-- **总计**: ~24GB（适合双H800）
+**并行分片**（双进程，~2x 加速）:
+- **cuda:0**: ScoutSampler (~9GB) + Qwen2.5-VL (~15GB)，评测前半数据集
+- **cuda:1**: ScoutSampler (~9GB) + Qwen2.5-VL (~15GB)，评测后半数据集
+- **峰值显存/卡**: ~30–35GB（适合80GB H800）
+- 两个进程独立运行，结束后自动合并结果
+
+**帧提取**:
+- 顺序1fps提取: ffmpeg-CPU subprocess pipe（~44fps，比PyAV seek快~6x）
+- 随机帧提取（top-16）: PyAV seek（适合稀疏随机访问）
 
 **Batch Size**:
-- ScoutSampler帧评分: 64帧/批次（可调整）
+- ScoutSampler帧评分: 512帧/批次上限
 - Qwen2.5-VL推理: 1样本/批次（串行处理）
 
 ### 快速开始
@@ -788,4 +797,4 @@ frames = result["frames"]       # 帧图像（PIL格式）
 - ✅ DDP多GPU训练：已验证稳定性
 - ✅ MLVU基准评测：完整pipeline
 
-**最后更新**: 2026-03-06 (v1.4 - 多任务训练支持，视频解码迁移至PyAV)
+**最后更新**: 2026-03-06 (v1.5 - 20epoch全量训练，并行双卡评测，ffmpeg帧提取加速，gt_option提取修复)

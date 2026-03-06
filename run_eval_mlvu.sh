@@ -1,155 +1,144 @@
 #!/bin/bash
 # ScoutSampler MLVU Evaluation Script
-# Evaluates trained ScoutSampler models on MLVU and MLVU_test benchmarks
+# Runs two parallel shards: GPU0 (first half) + GPU1 (second half), each with both models on same card.
 
 cd /jiangwenjia/LongVideo/TrainSampler1
 
-# Environment variables
-export CUDA_VISIBLE_DEVICES=0,1
 export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
 export TOKENIZERS_PARALLELISM=false
 
-# Configuration
-CHECKPOINT_PATH="outputs/full_train_20260129_033717/epoch_2.pt"  # Path to checkpoint
-DATASET="mlvu"           # Dataset: "mlvu" or "mlvu_test"
-SCOUT_DEVICE="cuda:0"    # Device for ScoutSampler
-QWEN_DEVICE="cuda:1"     # Device for Qwen2.5-VL
-TOP_K=16                 # Number of buckets to select
-TARGET_FPS=1.0           # Frame extraction FPS
-MIN_BUCKET_DIST=10       # Minimum frames between buckets
-MAX_SAMPLES=""           # Limit samples for testing (empty = all)
-
-# Output directory (default: auto-generated with timestamp)
+# ── Defaults ──────────────────────────────────────────────────────────────────
+CHECKPOINT="outputs/full_train_20260306_131611/epoch_20.pt"
+DATASET="mlvu"    # mlvu | mlvu_test
+MAX_SAMPLES=""    # limit for quick tests (empty = all)
 OUTPUT_DIR=""
 
-# Parse command line arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --checkpoint)
-            CHECKPOINT_PATH="$2"
-            shift 2
-            ;;
-        --dataset)
-            DATASET="$2"
-            shift 2
-            ;;
-        --max-samples)
-            MAX_SAMPLES="$2"
-            shift 2
-            ;;
-        --output-dir)
-            OUTPUT_DIR="$2"
-            shift 2
-            ;;
+        --checkpoint)  CHECKPOINT="$2";  shift 2 ;;
+        --dataset)     DATASET="$2";     shift 2 ;;
+        --max-samples) MAX_SAMPLES="$2"; shift 2 ;;
+        --output-dir)  OUTPUT_DIR="$2";  shift 2 ;;
         --help)
             echo "Usage: bash run_eval_mlvu.sh [OPTIONS]"
-            echo ""
-            echo "Options:"
-            echo "  --checkpoint PATH    Path to checkpoint (default: outputs/full_train_20260129_033717/epoch_2.pt)"
-            echo "  --dataset NAME       Dataset: mlvu or mlvu_test (default: mlvu)"
-            echo "  --max-samples N      Limit number of samples (default: all)"
-            echo "  --output-dir DIR     Output directory (default: auto-generated)"
-            echo "  --help               Show this help message"
-            echo ""
-            echo "Examples:"
-            echo "  # Evaluate on MLVU dev set"
-            echo "  bash run_eval_mlvu.sh --dataset mlvu"
-            echo ""
-            echo "  # Evaluate on MLVU test set"
-            echo "  bash run_eval_mlvu.sh --dataset mlvu_test"
-            echo ""
-            echo "  # Quick test with 10 samples"
-            echo "  bash run_eval_mlvu.sh --dataset mlvu --max-samples 10"
-            exit 0
-            ;;
-        *)
-            echo "Unknown option: $1"
-            echo "Use --help for usage information"
-            exit 1
-            ;;
+            echo "  --checkpoint PATH   checkpoint to evaluate"
+            echo "  --dataset NAME      mlvu | mlvu_test  (default: mlvu)"
+            echo "  --max-samples N     limit samples for quick tests"
+            echo "  --output-dir DIR    output directory (default: auto)"
+            exit 0 ;;
+        *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
 
-echo "========================================="
-echo "ScoutSampler MLVU Evaluation"
-echo "========================================="
-echo "Checkpoint: $CHECKPOINT_PATH"
-echo "Dataset: $DATASET"
-echo "Scout device: $SCOUT_DEVICE"
-echo "Qwen device: $QWEN_DEVICE"
-echo "Top-k buckets: $TOP_K"
-echo "Target FPS: $TARGET_FPS"
-if [ -n "$MAX_SAMPLES" ]; then
-    echo "Max samples: $MAX_SAMPLES"
-else
-    echo "Max samples: all"
+if [ ! -f "$CHECKPOINT" ]; then
+    echo "Error: checkpoint not found: $CHECKPOINT"; exit 1
 fi
-if [ -n "$OUTPUT_DIR" ]; then
-    echo "Output dir: $OUTPUT_DIR"
-else
-    echo "Output dir: auto-generated"
+
+TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+OUTPUT_DIR="${OUTPUT_DIR:-eval_results/${DATASET}_${TIMESTAMP}}"
+mkdir -p "$OUTPUT_DIR"
+
+# ── Get dataset size ───────────────────────────────────────────────────────────
+TOTAL=$(python - <<PYEOF 2>/dev/null | tail -1
+import sys
+sys.path.insert(0, '/jiangwenjia/LongVideo/BaselineDesign')
+if '${DATASET}' == 'mlvu':
+    from mlvu_dataset import MLVUDataset
+    print(len(MLVUDataset('/jiangwenjia/data/MLVU/MLVU/json', '/jiangwenjia/data/MLVU/MLVU/video')))
+else:
+    from mlvu_test_dataset import MLVUTestDataset
+    print(len(MLVUTestDataset()))
+PYEOF
+)
+
+# Apply --max-samples cap
+if [ -n "$MAX_SAMPLES" ] && [ "$MAX_SAMPLES" -lt "$TOTAL" ]; then
+    TOTAL=$MAX_SAMPLES
 fi
+
+SPLIT=$((TOTAL / 2))
+
 echo "========================================="
+echo "ScoutSampler MLVU Parallel Evaluation"
+echo "========================================="
+echo "Checkpoint : $CHECKPOINT"
+echo "Dataset    : $DATASET  ($TOTAL samples)"
+echo "GPU 0      : samples   0 ~ $((SPLIT-1))  (ScoutSampler+Qwen on cuda:0)"
+echo "GPU 1      : samples $SPLIT ~ $((TOTAL-1))  (ScoutSampler+Qwen on cuda:1)"
+echo "Output     : $OUTPUT_DIR"
+echo "========================================="
+
+# ── Launch both shards in parallel ────────────────────────────────────────────
+python eval_mlvu.py \
+    --checkpoint "$CHECKPOINT" --dataset "$DATASET" \
+    --scout-device cuda:0 --qwen-device cuda:0 \
+    --start-idx 0 --max-samples $SPLIT \
+    --no-visualizations --output-dir "${OUTPUT_DIR}/shard0" \
+    > "${OUTPUT_DIR}/log_gpu0.txt" 2>&1 &
+PID0=$!
+
+python eval_mlvu.py \
+    --checkpoint "$CHECKPOINT" --dataset "$DATASET" \
+    --scout-device cuda:1 --qwen-device cuda:1 \
+    --start-idx $SPLIT --max-samples $((TOTAL - SPLIT)) \
+    --no-visualizations --output-dir "${OUTPUT_DIR}/shard1" \
+    > "${OUTPUT_DIR}/log_gpu1.txt" 2>&1 &
+PID1=$!
+
+echo "Running  PID0=$PID0  PID1=$PID1"
+echo "Logs: ${OUTPUT_DIR}/log_gpu0.txt  |  log_gpu1.txt"
 echo ""
 
-# Check if checkpoint exists
-if [ ! -f "$CHECKPOINT_PATH" ]; then
-    echo "Error: Checkpoint not found: $CHECKPOINT_PATH"
-    exit 1
-fi
+wait $PID0; E0=$?
+wait $PID1; E1=$?
 
-# Build command
-CMD="python eval_mlvu.py \
-    --checkpoint $CHECKPOINT_PATH \
-    --dataset $DATASET \
-    --scout-device $SCOUT_DEVICE \
-    --qwen-device $QWEN_DEVICE \
-    --top-k $TOP_K \
-    --target-fps $TARGET_FPS \
-    --min-bucket-distance $MIN_BUCKET_DIST"
+[ $E0 -ne 0 ] && echo "GPU0 shard failed (exit=$E0)"
+[ $E1 -ne 0 ] && echo "GPU1 shard failed (exit=$E1)"
+[ $((E0 + E1)) -ne 0 ] && exit 1
 
-# Add optional arguments
-if [ -n "$MAX_SAMPLES" ]; then
-    CMD="$CMD --max-samples $MAX_SAMPLES"
-fi
+# ── Merge results ─────────────────────────────────────────────────────────────
+python - "$OUTPUT_DIR" <<'PYEOF'
+import json, sys
+from pathlib import Path
 
-if [ -n "$OUTPUT_DIR" ]; then
-    CMD="$CMD --output-dir $OUTPUT_DIR"
-fi
+base = Path(sys.argv[1])
+samples = []
+for shard in ["shard0", "shard1"]:
+    f = base / shard / "results.json"
+    if f.exists():
+        samples.extend(json.load(open(f)).get("per_sample_results", []))
 
-# Run evaluation
-echo "Running evaluation..."
-echo "Command: $CMD"
+correct = sum(1 for s in samples if s.get("correct"))
+errors  = sum(1 for s in samples if s.get("error"))
+total   = len(samples)
+
+per_task = {}
+for s in samples:
+    t = s.get("task_type", "unknown")
+    per_task.setdefault(t, {"correct": 0, "total": 0})
+    per_task[t]["total"] += 1
+    if s.get("correct"):
+        per_task[t]["correct"] += 1
+
+merged = {
+    "overall_accuracy": correct / total * 100 if total else 0,
+    "correct_samples": correct, "total_samples": total, "error_samples": errors,
+    "per_task_accuracy": {t: v["correct"]/v["total"]*100 for t, v in per_task.items()},
+    "per_task_counts": per_task,
+    "per_sample_results": samples,
+}
+json.dump(merged, open(base / "results.json", "w"), indent=2, ensure_ascii=False)
+
+print(f"\n{'='*50}")
+print(f"Overall : {merged['overall_accuracy']:.2f}%  ({correct}/{total})")
+if errors:
+    print(f"Errors  : {errors}")
+print("Per-task:")
+for t, v in sorted(per_task.items()):
+    print(f"  {t:20s}  {v['correct']/v['total']*100:.2f}%  ({v['correct']}/{v['total']})")
+print(f"\nResults : {base / 'results.json'}")
+print(f"{'='*50}")
+PYEOF
+
 echo ""
-
-eval $CMD
-
-EXIT_CODE=$?
-
-echo ""
-echo "========================================="
-if [ $EXIT_CODE -eq 0 ]; then
-    echo "Evaluation completed successfully!"
-else
-    echo "Evaluation failed with exit code: $EXIT_CODE"
-fi
-echo "========================================="
-
-exit $EXIT_CODE
-
-# Usage Examples:
-#
-# 1. Evaluate on MLVU dev set with default checkpoint
-#    bash run_eval_mlvu.sh --dataset mlvu
-#
-# 2. Evaluate on MLVU test set
-#    bash run_eval_mlvu.sh --dataset mlvu_test
-#
-# 3. Quick test with 10 samples
-#    bash run_eval_mlvu.sh --dataset mlvu --max-samples 10
-#
-# 4. Evaluate specific checkpoint
-#    bash run_eval_mlvu.sh --checkpoint outputs/best.pt --dataset mlvu
-#
-# 5. Custom output directory
-#    bash run_eval_mlvu.sh --dataset mlvu --output-dir my_results
+echo "Done. Output: $OUTPUT_DIR"

@@ -8,6 +8,35 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## ⚠️ Recent Updates
 
+### v1.5 (2026-03-06): 20-Epoch Training + Parallel Evaluation + Bug Fixes
+
+**20-Epoch Full Training**:
+- `run_train.sh`: `NUM_EPOCHS` changed from 5 → 20
+- `trainer.py`: checkpoint interval changed from every 2 epochs → every 4 epochs (saves epoch_4, 8, 12, 16, 20)
+- Completed training: 891 samples (ego + plotQA), loss 0.5787 → **0.18737** (−68% total reduction)
+- Checkpoints: `outputs/full_train_20260306_131611/epoch_{4,8,12,16,20}.pt` (4.5GB each)
+
+**Frame Extraction Speedup (ffmpeg-CPU Pipe)**:
+- `end_to_end_eval.py`: `extract_frames_at_fps` rewritten from PyAV seek-per-frame (~7fps) to ffmpeg-CPU subprocess pipe (~44fps)
+- For a 600s video at 1fps: ~13s (ffmpeg-CPU) vs ~81s (PyAV seek) — **6x speedup**
+- Approach: `ffmpeg -vf fps=1 -f rawvideo -pix_fmt rgb24` piped to subprocess stdout, read as numpy array
+- Metadata (fps, width, height) still read via PyAV header (no decoding); only sequential decode uses ffmpeg
+
+**Parallel Dual-GPU Evaluation**:
+- `run_eval_mlvu.sh`: completely rewritten — now runs **two independent parallel shards**
+  - GPU 0: ScoutSampler + Qwen both on `cuda:0`, evaluates first half of dataset
+  - GPU 1: ScoutSampler + Qwen both on `cuda:1`, evaluates second half of dataset
+  - Results merged inline via Python after both shards complete
+  - Memory: ~8.7GB (Scout) + ~15.5GB (Qwen) + activations ≈ 30–35GB peak, fits in 80GB H800
+- `eval_mlvu.py`: added `--start-idx` argument for dataset sharding (slices `dataset.data_list`)
+- **Speedup**: ~2x vs old serial single-process setup
+
+**Bug Fix — Ground Truth Option Extraction**:
+- `end_to_end_eval.py`: fixed `gt_option` extraction in `evaluate_single_sample`
+- **Bug**: `extract_answer_option(ground_truth)` was called on text like "Yellow" → returned `None` → all samples marked wrong
+- **Fix**: match ground truth text against `candidates` list by index to get letter (A/B/C/D); fall back to `extract_answer_option` only if no match
+- **Impact**: evaluation was reporting 0% accuracy for all samples; now reports correct accuracy (60% on quick test)
+
 ### v1.4 (2026-03-06): Multi-Task Training & PyAV Migration
 
 **Multi-Task Training**:
@@ -142,9 +171,9 @@ Validates model on actual downstream task (LLM QA accuracy):
 3. Select top-K buckets with min_bucket_distance constraint
 4. Feed to Qwen2.5-VL for answer generation
 
-**Multi-GPU Setup**:
-- ScoutSampler on `cuda:0` (~6GB)
-- Qwen2.5-VL on `cuda:1` (~14GB)
+**Multi-GPU Setup (parallel shards)**:
+- GPU 0: ScoutSampler + Qwen2.5-VL both on `cuda:0`, evaluates first half
+- GPU 1: ScoutSampler + Qwen2.5-VL both on `cuda:1`, evaluates second half
 
 ## Common Commands
 
@@ -397,23 +426,24 @@ Epoch 2/2: Loss 0.5589, Time 1m39s (10.2% improvement)
 
 ### Evaluation Architecture
 
-ScoutSampler evaluation uses a **model-parallel** setup (NOT data-parallel):
+ScoutSampler evaluation uses a **parallel data-sharding** setup (both models on same GPU):
 
 ```
-GPU 0 (cuda:0): ScoutSampler (~9GB)
-    ↓
-    Score all frames @ 1 FPS
-    ↓
-GPU 1 (cuda:1): Qwen2.5-VL (~15GB)
-    ↓
-    LLM inference on selected frames
+GPU 0 (cuda:0): ScoutSampler (~9GB) + Qwen2.5-VL (~15GB)
+    ↓ evaluates samples 0 ~ N/2-1
+
+GPU 1 (cuda:1): ScoutSampler (~9GB) + Qwen2.5-VL (~15GB)
+    ↓ evaluates samples N/2 ~ N-1
+
+→ Results merged after both finish
 ```
 
 **Key characteristics**:
-- **Serial processing**: One video sample at a time
-- **Batch scoring**: ScoutSampler processes 64 frames/batch (configurable)
-- **Single-sample inference**: Qwen2.5-VL processes 1 sample at a time
-- **Total GPU memory**: ~24GB (fits on dual H800 80GB)
+- **Parallel shards**: Two independent processes, one per GPU, ~2x speedup
+- **Batch scoring**: ScoutSampler processes frames in batches (max_batch_frames=512)
+- **Single-sample inference**: Qwen2.5-VL processes 1 sample at a time per shard
+- **Peak GPU memory per card**: ~30–35GB (fits in 80GB H800)
+- **Frame extraction**: ffmpeg-CPU subprocess pipe @ 1 FPS (~44fps throughput, ~6x faster than PyAV seek)
 
 ### Evaluation Pipeline
 

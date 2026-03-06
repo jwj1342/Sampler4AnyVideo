@@ -750,8 +750,8 @@ class ScoutSamplerTrainer:
                         import traceback
                         traceback.print_exc()
 
-                # Save epoch checkpoint every 2 epochs (with barrier inside save_checkpoint)
-                if epoch % 2 == 0:
+                # Save epoch checkpoint every 4 epochs (with barrier inside save_checkpoint)
+                if epoch % 4 == 0:
                     self.save_checkpoint(f'epoch_{epoch}')
 
             if self.is_main_process:
