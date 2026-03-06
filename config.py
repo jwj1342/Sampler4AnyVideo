@@ -3,7 +3,14 @@ Training configuration for ScoutSampler.
 """
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import List, Optional
+
+
+# Task registry: maps task name to JSONL path
+TASK_REGISTRY = {
+    "ego": "/jiangwenjia/LongVideo/DatasetCreate1/output/ego_full_dev/results.jsonl",
+    "plotQA": "/jiangwenjia/LongVideo/DatasetCreate1/output/plotQA_full_dev/results_full.jsonl",
+}
 
 
 @dataclass
@@ -55,15 +62,10 @@ class TrainConfig:
     # Hardware configuration - Optimized for performance
     device: str = "cuda"
     mixed_precision: bool = False  # IMPORTANT: Must be False! BCE loss is unsafe with autocast
-    num_workers: int = 8  # Multi-worker loading (set to 8 for preprocessed frames, 0 for video decoding)
-
-    # GPU video decoding configuration (5-10x faster than cv2)
-    use_gpu_decode: bool = True  # Use decord with GPU acceleration for video loading
-    num_decode_gpus: int = 2  # Number of GPUs for multi-GPU decode load balancing
-    enable_multi_gpu_decode: bool = True  # Enable round-robin GPU selection for decoding
+    num_workers: int = 8  # Multi-worker loading (PyAV is CPU-based, safe for both video decode and preprocessed modes)
 
     # Preprocessed frames configuration (10-20x faster than video decoding)
-    use_preprocessed_frames: bool = True  # Use preprocessed JPG frames instead of video decoding (ENABLED)
+    use_preprocessed_frames: bool = False  # Use preprocessed JPG frames instead of video decoding (default: off)
     preprocessed_frames_root: str = "/jiangwenjia/LongVideo/DatasetCreate1/output/video_frames"  # Root dir for preprocessed frames
 
     # Multi-GPU evaluation configuration (to avoid OOM)
@@ -77,6 +79,9 @@ class TrainConfig:
     output_dir: str = "/jiangwenjia/LongVideo/TrainSampler1/outputs"
     experiment_name: str = "scout_sampler_v1"
     use_wandb: bool = True  # Enable wandb logging
+
+    # Task selection
+    tasks: Optional[List[str]] = None  # Tasks to train on (None = all registered tasks)
 
     # Query template
     query_template: str = "The current frame contains content related to: {query}"
@@ -97,6 +102,17 @@ class TrainConfig:
         assert self.learning_rate > 0, "learning_rate must be > 0"
         assert self.gaussian_sigma > 0, "gaussian_sigma must be > 0"
         assert 0 < self.train_ratio <= 1, "train_ratio must be in (0, 1], use 1.0 for no validation split"
+
+    def get_task_jsonl_paths(self) -> List[str]:
+        """Return JSONL paths based on tasks field. None = all registered tasks."""
+        if self.tasks is None:
+            return list(TASK_REGISTRY.values())
+        paths = []
+        for task in self.tasks:
+            if task not in TASK_REGISTRY:
+                raise ValueError(f"Unknown task: {task}. Available: {list(TASK_REGISTRY.keys())}")
+            paths.append(TASK_REGISTRY[task])
+        return paths
 
 
 @dataclass

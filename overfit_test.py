@@ -193,6 +193,7 @@ def run_overfit_test(
     batch_size: int = 2,
     e2e_eval_interval: int = 20,
     skip_dataset_validation: bool = False,
+    tasks: Optional[List[str]] = None,
 ):
     """
     Run comprehensive overfitting test including E2E evaluation.
@@ -253,6 +254,7 @@ def run_overfit_test(
         use_wandb=use_wandb,
         max_samples=num_samples,
         experiment_name=f"overfit_test_{num_samples}samples",
+        tasks=tasks,
     )
 
     # Print data loading configuration
@@ -263,7 +265,7 @@ def run_overfit_test(
         print(f"  num_workers: {config.num_workers} (multi-threaded loading)")
     else:
         print(f"  Video root: {config.video_root}")
-        print(f"  GPU decode: {config.use_gpu_decode}")
+        print(f"  Decode: PyAV (CPU)")
         print(f"  num_workers: {config.num_workers}")
 
     # Create model to get processor
@@ -291,6 +293,14 @@ def run_overfit_test(
     print(f"  ✓ Trainable parameters: {trainable:,}")
     print(f"  ✓ Total parameters: {total:,}")
 
+    # Resolve multi-task JSONL paths
+    jsonl_paths = None
+    if config.tasks is not None:
+        jsonl_paths = config.get_task_jsonl_paths()
+        print(f"\nMulti-task training: {config.tasks}")
+        for p in jsonl_paths:
+            print(f"  - {p}")
+
     # Create small dataset
     print("\nLoading dataset...")
     if config.use_preprocessed_frames:
@@ -303,6 +313,7 @@ def run_overfit_test(
             split="all",  # Use all samples for overfitting
             query_template=config.query_template,
             max_samples=num_samples,
+            jsonl_paths=jsonl_paths,
         )
     else:
         dataset = BestOfNDataset(
@@ -316,6 +327,7 @@ def run_overfit_test(
             split="all",  # Use all samples for overfitting
             query_template=config.query_template,
             max_samples=num_samples,
+            jsonl_paths=jsonl_paths,
         )
 
     print(f"  ✓ Dataset size: {len(dataset)}")
@@ -428,7 +440,6 @@ def run_overfit_test(
                     log_dict = {'overfit/e2e_accuracy': initial_accuracy}
 
                     # Log score curve figure for ONLY the first video (per user request)
-                    from pathlib import Path
                     if len(score_curve_figs) > 0 and len(per_sample_results) > 0:
                         fig = score_curve_figs[0]
                         sample_result = per_sample_results[0]
@@ -580,7 +591,6 @@ def run_overfit_test(
                             log_dict = {'overfit/e2e_accuracy': accuracy}
 
                             # Log score curve figure for ONLY the first video (per user request)
-                            from pathlib import Path
                             if len(score_curve_figs) > 0 and len(per_sample_results) > 0:
                                 fig = score_curve_figs[0]
                                 sample_result = per_sample_results[0]
@@ -828,6 +838,10 @@ Examples:
         action="store_true",
         help="Disable end-to-end evaluation"
     )
+    parser.add_argument(
+        "--tasks", nargs="+", default=None,
+        help="Tasks to train on (e.g. ego plotQA). Default: all registered tasks."
+    )
 
     args = parser.parse_args()
 
@@ -844,6 +858,7 @@ Examples:
         batch_size=args.batch_size,
         e2e_eval_interval=args.e2e_eval_interval,
         skip_dataset_validation=args.skip_dataset_validation,
+        tasks=args.tasks,
     )
 
     if final_loss is not None:

@@ -194,6 +194,13 @@ def main():
         help="Disable mixed precision training"
     )
 
+    # Data loading mode
+    parser.add_argument(
+        "--use_preprocessed_frames",
+        action="store_true",
+        help="Use preprocessed JPG frames instead of video decoding (faster but requires pre-extracted frames)"
+    )
+
     # Evaluation
     parser.add_argument(
         "--no_e2e_eval",
@@ -211,6 +218,12 @@ def main():
         "--use_wandb",
         action="store_true",
         help="Enable Wandb logging"
+    )
+
+    # Task selection
+    parser.add_argument(
+        "--tasks", nargs="+", default=None,
+        help="Tasks to train on (e.g. ego plotQA). Default: all registered tasks."
     )
 
     # Resume training
@@ -259,9 +272,11 @@ def main():
         device=args.device,
         num_workers=args.num_workers,
         mixed_precision=not args.no_mixed_precision,
+        use_preprocessed_frames=args.use_preprocessed_frames,
         enable_e2e_eval=not args.no_e2e_eval,
         skip_initial_e2e_eval=args.skip_initial_e2e_eval,
         use_wandb=args.use_wandb,
+        tasks=args.tasks,
     )
 
     # Print configuration (only on main process)
@@ -277,6 +292,15 @@ def main():
             print(f"  World size: {world_size}")
             print(f"  Per-GPU batch size: {config.batch_size}")
             print(f"  Global batch size: {config.batch_size * world_size}")
+        print("-"*60)
+        print("Tasks:")
+        if config.tasks:
+            print(f"  Selected: {config.tasks}")
+        else:
+            from config import TASK_REGISTRY
+            print(f"  All registered: {list(TASK_REGISTRY.keys())}")
+        for p in config.get_task_jsonl_paths():
+            print(f"  - {p}")
         print("-"*60)
         print("Model:")
         print(f"  Trainable layers: {config.num_trainable_layers}")

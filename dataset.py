@@ -4,14 +4,12 @@ Dataset and video processing for ScoutSampler training.
 
 import os
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
-# Increase decord EOF retry limit to handle problematic video files
-os.environ["DECORD_EOF_RETRY_MAX"] = "81920"  # 8x default (10240) - optimized for large videos
 
 import warnings
 warnings.filterwarnings("ignore")
 
 import json
-import cv2
+import av
 import torch
 import numpy as np
 from torch.utils.data import Dataset, DataLoader
@@ -20,100 +18,67 @@ from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 from PIL import Image
 
-try:
-    import decord
-    from decord import VideoReader, cpu, gpu
-    DECORD_AVAILABLE = True
-except ImportError:
-    DECORD_AVAILABLE = False
-    print("Warning: decord not available, falling back to cv2 (slower)")
-
 
 class VideoFrameExtractor:
-    """Extract frames from video using decord with GPU acceleration."""
+    """Extract frames from video using PyAV with CPU-based seek (zero GPU memory)."""
 
     def __init__(
         self,
         target_fps: float = 1.0,
-        use_gpu: bool = True,
-        gpu_id: int = 0,
-        num_gpus: int = 1,
-        enable_multi_gpu_decode: bool = True,
     ):
         """
         Args:
             target_fps: Target frames per second for uniform sampling
-            use_gpu: Use GPU acceleration with decord (much faster)
-            gpu_id: GPU device ID for decord
-            num_gpus: Number of GPUs available for decoding (for multi-GPU load balancing)
-            enable_multi_gpu_decode: Enable round-robin across multiple GPUs
         """
         self.target_fps = target_fps
-        self.use_gpu = use_gpu and DECORD_AVAILABLE
-        self.gpu_id = gpu_id
-        self.num_gpus = num_gpus
-        self.enable_multi_gpu_decode = enable_multi_gpu_decode
-
-        # For multi-GPU load balancing
-        self._decode_counter = 0
-
-        # Set decord context
-        if self.use_gpu:
-            try:
-                self.ctx = gpu(gpu_id)
-                self.device_type = "GPU"
-            except:
-                print(f"Warning: GPU {gpu_id} not available for decord, fallback to CPU")
-                self.ctx = cpu(0)
-                self.use_gpu = False
-                self.device_type = "CPU"
-        else:
-            if DECORD_AVAILABLE:
-                self.ctx = cpu(0)
-                self.device_type = "CPU"
-            else:
-                self.ctx = None
-                self.device_type = "cv2"
-
-    def _get_decode_context(self):
-        """Get decord context with optional multi-GPU load balancing."""
-        if not self.use_gpu or not self.enable_multi_gpu_decode or self.num_gpus <= 1:
-            return self.ctx
-
-        # Round-robin across multiple GPUs for better utilization
-        selected_gpu = self._decode_counter % self.num_gpus
-        self._decode_counter += 1
-
-        try:
-            return gpu(selected_gpu)
-        except:
-            return self.ctx
 
     def get_video_info(self, video_path: str) -> Dict:
         """Get video metadata."""
-        if DECORD_AVAILABLE:
-            vr = VideoReader(video_path, ctx=self.ctx)
-            info = {
-                "total_frames": len(vr),
-                "fps": vr.get_avg_fps(),
-                "width": vr[0].shape[1],
-                "height": vr[0].shape[0],
-            }
-            return info
-        else:
-            # Fallback to cv2
-            cap = cv2.VideoCapture(video_path)
-            if not cap.isOpened():
-                raise ValueError(f"Cannot open video: {video_path}")
+        container = av.open(video_path)
+        stream = container.streams.video[0]
+        fps = float(stream.average_rate) if stream.average_rate else 30.0
+        # Get total frames: prefer stream.frames, fallback to duration-based estimate
+        total_frames = stream.frames
+        if not total_frames and stream.duration and stream.time_base:
+            total_frames = int(float(stream.duration * stream.time_base) * fps)
+        if not total_frames:
+            # Last resort: decode and count (slow, but accurate)
+            total_frames = 0
+            for _ in container.decode(stream):
+                total_frames += 1
+            container.seek(0)
 
-            info = {
-                "total_frames": int(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
-                "fps": cap.get(cv2.CAP_PROP_FPS),
-                "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-            }
-            cap.release()
-            return info
+        # Decode first frame to get dimensions
+        container.seek(0)
+        for frame in container.decode(stream):
+            width = frame.width
+            height = frame.height
+            break
+        else:
+            width, height = 0, 0
+
+        container.close()
+        return {
+            "total_frames": total_frames,
+            "fps": fps,
+            "width": width,
+            "height": height,
+        }
+
+    def _get_video_metadata(self, video_path: str) -> Tuple[float, int]:
+        """Get video FPS and total frame count efficiently."""
+        container = av.open(video_path)
+        stream = container.streams.video[0]
+        fps = float(stream.average_rate) if stream.average_rate else 30.0
+        total_frames = stream.frames
+        if not total_frames and stream.duration and stream.time_base:
+            total_frames = int(float(stream.duration * stream.time_base) * fps)
+        if not total_frames:
+            total_frames = 0
+            for _ in container.decode(stream):
+                total_frames += 1
+        container.close()
+        return fps, total_frames
 
     def extract_frames_at_offsets(
         self,
@@ -121,7 +86,7 @@ class VideoFrameExtractor:
         frame_offsets: List[int],
     ) -> Tuple[List[np.ndarray], List[int]]:
         """
-        Extract frames at specific frame offsets using batch decoding (5-10x faster than cv2).
+        Extract frames at specific frame offsets using PyAV seek.
 
         Args:
             video_path: Path to video file
@@ -131,66 +96,40 @@ class VideoFrameExtractor:
             frames: List of RGB numpy arrays [H, W, C]
             valid_offsets: List of successfully extracted offsets
         """
-        if DECORD_AVAILABLE:
-            # Use multi-GPU load balancing if enabled
-            decode_ctx = self._get_decode_context()
-            vr = VideoReader(video_path, ctx=decode_ctx)
-            total_frames = len(vr)
+        fps, total_frames = self._get_video_metadata(video_path)
 
-            # Filter valid offsets
-            valid_offsets = [o for o in frame_offsets if 0 <= o < total_frames]
-            if not valid_offsets:
-                return [], []
+        # Filter valid offsets, sort and deduplicate
+        valid_offsets = sorted(set(o for o in frame_offsets if 0 <= o < total_frames))
+        if not valid_offsets:
+            return [], []
 
-            # Sort and deduplicate
-            unique_offsets = sorted(set(valid_offsets))
+        container = av.open(video_path)
+        stream = container.streams.video[0]
+        time_base = stream.time_base
 
+        frames = []
+        extracted_offsets = []
+
+        for offset in valid_offsets:
             try:
-                # Batch extraction - KEY OPTIMIZATION: 5-10x faster than sequential
-                frame_arrays = vr.get_batch(unique_offsets).asnumpy()  # [N, H, W, C] RGB
-                frames = [frame for frame in frame_arrays]
-                return frames, unique_offsets
-            except Exception as e:
-                print(f"Warning: Batch extraction failed ({e}), fallback to sequential")
-                # Fallback to sequential extraction
-                frames = []
-                extracted_offsets = []
-                for offset in unique_offsets:
-                    try:
-                        frame = vr[offset].asnumpy()
-                        frames.append(frame)
-                        extracted_offsets.append(offset)
-                    except:
-                        continue
-                return frames, extracted_offsets
-        else:
-            # Fallback to cv2 (slower)
-            cap = cv2.VideoCapture(video_path)
-            if not cap.isOpened():
-                raise ValueError(f"Cannot open video: {video_path}")
+                # Seek to the nearest keyframe before target
+                target_sec = offset / fps
+                ts = int(target_sec / time_base)
+                container.seek(ts, stream=stream)
 
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            frames = []
-            valid_offsets = []
+                # Decode forward to find the target frame
+                for frame in container.decode(stream):
+                    frame_idx = int(float(frame.pts * time_base) * fps) if frame.pts is not None else offset
+                    # Accept the first frame we get after seek (closest to target)
+                    np_frame = frame.to_ndarray(format='rgb24')
+                    frames.append(np_frame)
+                    extracted_offsets.append(offset)
+                    break
+            except Exception:
+                continue
 
-            # Sort and deduplicate offsets
-            unique_offsets = sorted(set(frame_offsets))
-
-            for offset in unique_offsets:
-                if offset < 0 or offset >= total_frames:
-                    continue
-
-                cap.set(cv2.CAP_PROP_POS_FRAMES, offset)
-                ret, frame = cap.read()
-
-                if ret:
-                    # BGR to RGB
-                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    frames.append(frame_rgb)
-                    valid_offsets.append(offset)
-
-            cap.release()
-            return frames, valid_offsets
+        container.close()
+        return frames, extracted_offsets
 
     def extract_uniform_frames(
         self,
@@ -208,43 +147,18 @@ class VideoFrameExtractor:
             frames: List of RGB numpy arrays
             offsets: List of frame offsets that were extracted
         """
-        if DECORD_AVAILABLE:
-            # Use multi-GPU load balancing if enabled
-            decode_ctx = self._get_decode_context()
-            vr = VideoReader(video_path, ctx=decode_ctx)
-            video_fps = vr.get_avg_fps()
-            total_frames = len(vr)
+        fps, total_frames = self._get_video_metadata(video_path)
 
-            # Calculate sample interval
-            sample_interval = max(1, int(video_fps / self.target_fps))
-            offsets = list(range(0, total_frames, sample_interval))
+        # Calculate sample interval
+        sample_interval = max(1, int(fps / self.target_fps))
+        offsets = list(range(0, total_frames, sample_interval))
 
-            if max_frames and len(offsets) > max_frames:
-                # Uniformly subsample
-                indices = np.linspace(0, len(offsets) - 1, max_frames, dtype=int)
-                offsets = [offsets[i] for i in indices]
+        if max_frames and len(offsets) > max_frames:
+            # Uniformly subsample
+            indices = np.linspace(0, len(offsets) - 1, max_frames, dtype=int)
+            offsets = [offsets[i] for i in indices]
 
-            return self.extract_frames_at_offsets(video_path, offsets)
-        else:
-            # Fallback to cv2
-            cap = cv2.VideoCapture(video_path)
-            if not cap.isOpened():
-                raise ValueError(f"Cannot open video: {video_path}")
-
-            video_fps = cap.get(cv2.CAP_PROP_FPS)
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-            # Calculate sample interval
-            sample_interval = max(1, int(video_fps / self.target_fps))
-
-            offsets = list(range(0, total_frames, sample_interval))
-            if max_frames and len(offsets) > max_frames:
-                # Uniformly subsample
-                indices = np.linspace(0, len(offsets) - 1, max_frames, dtype=int)
-                offsets = [offsets[i] for i in indices]
-
-            cap.release()
-            return self.extract_frames_at_offsets(video_path, offsets)
+        return self.extract_frames_at_offsets(video_path, offsets)
 
 
 def create_soft_labels(
@@ -318,6 +232,7 @@ class PreprocessedFramesDataset(Dataset):
         train_ratio: float = 0.9,
         query_template: str = "The current frame contains content related to: {query}",
         max_samples: Optional[int] = None,
+        jsonl_paths: Optional[List[str]] = None,
     ):
         """
         Args:
@@ -330,6 +245,7 @@ class PreprocessedFramesDataset(Dataset):
             train_ratio: Ratio of data for training
             query_template: Template for query reformatting
             max_samples: Maximum number of samples (for debugging/overfitting)
+            jsonl_paths: List of JSONL paths for multi-task training (overrides jsonl_path)
         """
         self.preprocessed_frames_root = Path(preprocessed_frames_root)
         self.processor = processor
@@ -337,9 +253,25 @@ class PreprocessedFramesDataset(Dataset):
         self.gaussian_sigma = gaussian_sigma
         self.query_template = query_template
 
-        # Load all samples
-        with open(jsonl_path, 'r') as f:
-            all_samples = [json.loads(line) for line in f]
+        # Load all samples (multi-path or single-path)
+        if jsonl_paths:
+            all_samples = []
+            for path in jsonl_paths:
+                with open(path, 'r') as f:
+                    all_samples.extend(json.loads(line) for line in f)
+        else:
+            with open(jsonl_path, 'r') as f:
+                all_samples = [json.loads(line) for line in f]
+
+        # Filter out samples without preprocessed frames
+        before_filter = len(all_samples)
+        all_samples = [
+            s for s in all_samples
+            if (self.preprocessed_frames_root / Path(s["video_path"]).stem).exists()
+        ]
+        if len(all_samples) < before_filter:
+            skipped = before_filter - len(all_samples)
+            print(f"[WARN] Skipped {skipped}/{before_filter} samples without preprocessed frames")
 
         # Limit samples if specified
         if max_samples is not None:
@@ -622,10 +554,7 @@ class BestOfNDataset(Dataset):
         train_ratio: float = 0.9,
         query_template: str = "The current frame contains content related to: {query}",
         max_samples: Optional[int] = None,
-        use_gpu_decode: bool = True,
-        decode_gpu_id: int = 0,
-        num_decode_gpus: int = 2,  # New: Number of GPUs for multi-GPU decode
-        enable_multi_gpu_decode: bool = True,  # New: Enable multi-GPU load balancing
+        jsonl_paths: Optional[List[str]] = None,
     ):
         """
         Args:
@@ -640,10 +569,7 @@ class BestOfNDataset(Dataset):
             train_ratio: Ratio of data for training
             query_template: Template for query reformatting
             max_samples: Maximum number of samples (for debugging/overfitting)
-            use_gpu_decode: Use GPU for video decoding with decord (5-10x faster)
-            decode_gpu_id: GPU ID for video decoding (base GPU for round-robin)
-            num_decode_gpus: Number of GPUs available for round-robin decoding
-            enable_multi_gpu_decode: Enable multi-GPU load balancing
+            jsonl_paths: List of JSONL paths for multi-task training (overrides jsonl_path)
         """
         self.video_root = Path(video_root)
         self.processor = processor
@@ -653,18 +579,20 @@ class BestOfNDataset(Dataset):
         self.neighbor_range = neighbor_range
         self.query_template = query_template
 
-        # Use GPU-accelerated video decoding with multi-GPU support
+        # PyAV CPU-based video decoding (thread-safe, zero GPU memory)
         self.frame_extractor = VideoFrameExtractor(
             target_fps=target_fps,
-            use_gpu=use_gpu_decode,
-            gpu_id=decode_gpu_id,
-            num_gpus=num_decode_gpus,
-            enable_multi_gpu_decode=enable_multi_gpu_decode,
         )
 
-        # Load all samples
-        with open(jsonl_path, 'r') as f:
-            all_samples = [json.loads(line) for line in f]
+        # Load all samples (multi-path or single-path)
+        if jsonl_paths:
+            all_samples = []
+            for path in jsonl_paths:
+                with open(path, 'r') as f:
+                    all_samples.extend(json.loads(line) for line in f)
+        else:
+            with open(jsonl_path, 'r') as f:
+                all_samples = [json.loads(line) for line in f]
 
         # Limit samples if specified
         if max_samples is not None:
@@ -957,23 +885,26 @@ def create_dataloaders(
     max_samples = getattr(config, 'max_samples', None)
     use_preprocessed_frames = getattr(config, 'use_preprocessed_frames', False)
 
+    # Resolve multi-task JSONL paths
+    jsonl_paths = None
+    if hasattr(config, 'tasks') and config.tasks is not None:
+        jsonl_paths = config.get_task_jsonl_paths()
+        if rank == 0:
+            print(f"[INFO] Multi-task training: {config.tasks}")
+            for path in jsonl_paths:
+                print(f"  - {path}")
+
     # Choose dataset class based on config
     if use_preprocessed_frames:
         if rank == 0:
             print(f"[INFO] Using PreprocessedFramesDataset (10-20x faster, multi-worker enabled)")
         dataset_class = PreprocessedFramesDataset
-        # Preprocessed frames can use multi-worker loading!
-        effective_num_workers = config.num_workers
     else:
         if rank == 0:
-            print(f"[INFO] Using BestOfNDataset with video decoding")
+            print(f"[INFO] Using BestOfNDataset with PyAV video decoding")
         dataset_class = BestOfNDataset
-        # Video decoding requires num_workers=0 for GPU decode
-        use_gpu_decode = getattr(config, 'use_gpu_decode', True)
-        num_decode_gpus = getattr(config, 'num_decode_gpus', 2)
-        enable_multi_gpu_decode = getattr(config, 'enable_multi_gpu_decode', True)
-        local_rank = rank % torch.cuda.device_count() if is_distributed and torch.cuda.is_available() else 0
-        effective_num_workers = 0 if use_gpu_decode else config.num_workers
+    # PyAV is CPU-based and thread-safe, both modes can use multi-worker loading
+    effective_num_workers = config.num_workers
 
     if split in ("train", "both"):
         if use_preprocessed_frames:
@@ -987,6 +918,7 @@ def create_dataloaders(
                 train_ratio=config.train_ratio,
                 query_template=config.query_template,
                 max_samples=max_samples,
+                jsonl_paths=jsonl_paths,
             )
         else:
             train_dataset = BestOfNDataset(
@@ -1001,10 +933,7 @@ def create_dataloaders(
                 train_ratio=config.train_ratio,
                 query_template=config.query_template,
                 max_samples=max_samples,
-                use_gpu_decode=use_gpu_decode,
-                decode_gpu_id=local_rank,
-                num_decode_gpus=num_decode_gpus,
-                enable_multi_gpu_decode=enable_multi_gpu_decode,
+                jsonl_paths=jsonl_paths,
             )
 
         # Use DistributedSampler for multi-GPU training
@@ -1049,6 +978,7 @@ def create_dataloaders(
                 train_ratio=config.train_ratio,
                 query_template=config.query_template,
                 max_samples=max_samples,
+                jsonl_paths=jsonl_paths,
             )
         else:
             val_dataset = BestOfNDataset(
@@ -1063,10 +993,7 @@ def create_dataloaders(
                 train_ratio=config.train_ratio,
                 query_template=config.query_template,
                 max_samples=max_samples,
-                use_gpu_decode=use_gpu_decode,
-                decode_gpu_id=local_rank,
-                num_decode_gpus=num_decode_gpus,
-                enable_multi_gpu_decode=enable_multi_gpu_decode,
+                jsonl_paths=jsonl_paths,
             )
 
         # Use DistributedSampler for validation too

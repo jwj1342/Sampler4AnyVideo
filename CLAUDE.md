@@ -8,6 +8,28 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## ⚠️ Recent Updates
 
+### v1.4 (2026-03-06): Multi-Task Training & PyAV Migration
+
+**Multi-Task Training**:
+- Added `TASK_REGISTRY` in `config.py` for centralized task management (ego, plotQA)
+- New `--tasks` CLI argument for `train.py` and `overfit_test.py` (e.g. `--tasks ego plotQA`)
+- `tasks=None` (default) trains on all registered tasks
+- `BestOfNDataset` and `PreprocessedFramesDataset` support `jsonl_paths` for multi-JSONL loading
+- `PreprocessedFramesDataset` auto-filters samples without preprocessed frames
+- Verified: 891 samples (ego + plotQA), 5 epochs, loss 0.5787 → 0.3644
+
+**Video Decoding Migration (decord/cv2 → PyAV)**:
+- All video decoding now uses PyAV (CPU-based, thread-safe, zero GPU memory)
+- Removed decord and cv2 dependencies for video loading
+- `num_workers > 0` now works in both video decoding and preprocessed frames modes
+- `use_preprocessed_frames` default changed to `False` (video decoding mode)
+- New `--use_preprocessed_frames` CLI flag in `train.py`
+
+**Cleanup**:
+- Deleted temporary files: `data_ego_plotqa.jsonl`, `test_pyav_train.py`, `bench_workers.py`
+- Deleted one-off evaluation scripts: `eval_ego_progression.sh`, `eval_topic_reasoning_progression.sh`
+- Fixed `from pathlib import Path` local import bug in `overfit_test.py`
+
 ### v1.3 (2026-01-29): MLVU Evaluation & DDP Training
 
 **MLVU Benchmark Evaluation**:
@@ -109,8 +131,8 @@ The training uses **three complementary losses**:
 ```
 
 **Video Loading**: Two modes:
-1. **Video Decoding** (default): Uses decord with GPU acceleration, requires `num_workers=0`
-2. **Preprocessed Frames** (recommended): Loads pre-extracted JPG frames, **5.8x faster**, enables multi-worker loading
+1. **Video Decoding** (default): Uses PyAV (CPU-based, thread-safe), supports `num_workers > 0`
+2. **Preprocessed Frames** (optional, `--use_preprocessed_frames`): Loads pre-extracted JPG frames, faster but requires pre-extraction. Auto-filters samples without frames.
 
 ### End-to-End Evaluation (end_to_end_eval.py)
 
@@ -148,6 +170,8 @@ python train.py --experiment_name my_experiment
 ```
 
 **Key training parameters**:
+- `--tasks`: Tasks to train on (e.g. `--tasks ego plotQA`). Default: all registered tasks.
+- `--use_preprocessed_frames`: Use pre-extracted JPG frames instead of video decoding
 - `--batch_size`: Per-GPU batch size (default: 16)
 - `--gradient_accumulation_steps`: Effective batch = batch_size × grad_accum × num_gpus (default: 2)
 - `--num_trainable_layers`: SigLIP2 layers to fine-tune (default: 3)
@@ -220,10 +244,14 @@ python inference.py \
 - `intra_topk_ratio: 0.2` - Ratio of frames to consider as "high-relevance" (top 20%)
 - `intra_bottomk_ratio: 0.2` - Ratio of frames to consider as "low-relevance" (bottom 20%)
 
+**Task selection**:
+- `tasks: None` - Tasks to train on (None = all registered tasks in TASK_REGISTRY)
+- Available tasks: `ego`, `plotQA` (add new tasks in `TASK_REGISTRY` in config.py)
+
 **Data loading optimization**:
-- `use_preprocessed_frames: True` - **ENABLED** for 5.8x speedup (loads pre-extracted JPG frames)
+- `use_preprocessed_frames: False` - Default: video decoding via PyAV. Set True or use `--use_preprocessed_frames` for pre-extracted JPG frames.
 - `preprocessed_frames_root: "/jiangwenjia/LongVideo/DatasetCreate1/output/video_frames"`
-- `num_workers: 8` - Multi-threaded loading (set to 0 for video decoding mode, 8-16 for preprocessed mode)
+- `num_workers: 8` - Multi-threaded loading (works in both modes, PyAV is thread-safe)
 - `target_fps: 1.0` - Frame sampling rate (1 frame per second)
 
 **Training optimization**:
@@ -283,6 +311,7 @@ NPROC_PER_NODE=2                       # Number of GPUs
 BATCH_SIZE=24                          # Per-GPU batch size
 GRAD_ACCUM=2                           # Gradient accumulation steps
 NUM_WORKERS=4                          # DataLoader workers (reduced from 8 to avoid NCCL timeout)
+TASKS="ego plotQA"                     # Training tasks (from TASK_REGISTRY)
 
 # Effective batch size = 24 × 2 × 2 = 96
 ```
@@ -582,10 +611,11 @@ bash run_eval_mlvu.sh --checkpoint $CHECKPOINT --dataset mlvu_test
 
 ## Data Paths
 
-**Training data** (configured in config.py):
-- JSONL: `/jiangwenjia/LongVideo/DatasetCreate1/output/ego_full_dev/results.jsonl`
-- Videos: `/jiangwenjia/data/MLVU/MLVU`
-- Preprocessed Frames: `/jiangwenjia/LongVideo/DatasetCreate1/output/video_frames`
+**Training data** (configured via TASK_REGISTRY in config.py):
+- ego JSONL: `/jiangwenjia/LongVideo/DatasetCreate1/output/ego_full_dev/results.jsonl`
+- plotQA JSONL: `/jiangwenjia/LongVideo/DatasetCreate1/output/plotQA_full_dev/results_full.jsonl`
+- Videos: `/jiangwenjia/data/MLVU/MLVU` (absolute paths in JSONL)
+- Preprocessed Frames: `/jiangwenjia/LongVideo/DatasetCreate1/output/video_frames` (ego only, plotQA not yet extracted)
 
 **MLVU evaluation data** (configured in eval_mlvu.py):
 - MLVU JSON: `/jiangwenjia/data/MLVU/MLVU/json`

@@ -5,8 +5,10 @@
 **核心特性**:
 - 直接使用SigLIP2原生图文匹配能力
 - 三损失函数：Top-k MIL Ranking + Soft Label BCE + Intra-Bag Variance
+- 多任务训练：通过 `TASK_REGISTRY` 集中管理，`--tasks ego plotQA` 一键切换
 - 端到端LLM评估（实际下游任务性能）
-- 预处理帧模式：5.8x训练速度提升
+- 视频解码：PyAV（CPU-based，线程安全，支持 num_workers > 0）
+- 预处理帧模式（可选）：`--use_preprocessed_frames` 开启，更快但需预提取帧
 
 ---
 
@@ -39,7 +41,7 @@ TrainSampler1/
 
 | 文件 | 功能 | 关键类/函数 |
 |------|------|------------|
-| `config.py` | 训练配置 | `TrainConfig`, `OverfitConfig` |
+| `config.py` | 训练配置 | `TrainConfig`, `OverfitConfig`, `TASK_REGISTRY` |
 | `model.py` | 模型架构 | `ScoutSampler`, `create_model()` |
 | `dataset.py` | 数据加载 | `BestOfNDataset`, `VideoFrameExtractor` |
 | `losses.py` | 损失计算 | `ScoutSamplerLoss`, `MILRankingLoss` (Top-k), `SoftLabelBCELoss`, `IntraBagVarianceLoss` |
@@ -60,10 +62,10 @@ cd /jiangwenjia/LongVideo/TrainSampler1
 bash run_overfit_test.sh
 ```
 
-或手动运行：
+或手动运行（指定任务）：
 
 ```bash
-python overfit_test.py --num_samples 10 --num_epochs 100 --e2e_eval_interval 20 --use_wandb
+python overfit_test.py --num_samples 10 --num_epochs 100 --e2e_eval_interval 20 --use_wandb --tasks ego plotQA
 ```
 
 这个测试会自动完成：
@@ -93,29 +95,35 @@ bash run_train.sh
 
 **配置说明** (`run_train.sh`):
 ```bash
-NPROC_PER_NODE=2   # GPU数量
-BATCH_SIZE=24      # Per-GPU batch size
-GRAD_ACCUM=2       # 梯度累积步数
-NUM_EPOCHS=2       # 训练轮数
-NUM_WORKERS=4      # 数据加载线程数
+NPROC_PER_NODE=2        # GPU数量
+BATCH_SIZE=24           # Per-GPU batch size
+GRAD_ACCUM=2            # 梯度累积步数
+NUM_EPOCHS=5            # 训练轮数
+NUM_WORKERS=4           # 数据加载线程数
+TASKS="ego plotQA"      # 训练任务（来自 TASK_REGISTRY）
 ```
 
-**实际训练效果**（2 epochs, 352 samples）:
-```
-Epoch 1/2 | Loss: 0.6226 | Time: 1m45s
-  ├─ Saved: outputs/full_train_*/epoch_1.pt (4.5GB)
+**关键 CLI 参数**:
+- `--tasks ego plotQA` — 指定训练任务（默认：全部注册任务）
+- `--use_preprocessed_frames` — 使用预处理帧模式（需要已提取帧，ego 任务可用）
+- `--no_e2e_eval` — 禁用端到端评估（加快训练）
 
-Epoch 2/2 | Loss: 0.5589 | Time: 1m39s (10.2% improvement)
-  └─ Saved: outputs/full_train_*/epoch_2.pt (4.5GB)
+**实际训练效果**（5 epochs, 891 samples, ego + plotQA）:
+```
+Epoch 1/5 | Loss: 0.5787 | Time: 3m47s
+Epoch 2/5 | Loss: 0.4870
+Epoch 3/5 | Loss: 0.4392
+Epoch 4/5 | Loss: 0.4107
+Epoch 5/5 | Loss: 0.3644 | (-37% total)
 
 ✅ Training completed successfully
-✅ Both checkpoints saved
+✅ Checkpoints saved (epoch_2.pt, epoch_4.pt)
 ✅ Wandb metrics uploaded
 ```
 
 **单卡训练**:
 ```bash
-python train.py --experiment_name scout_ego_v1 --use_wandb
+python train.py --experiment_name scout_v1 --tasks ego plotQA --use_wandb
 ```
 
 ### 3. MLVU基准评测
@@ -282,9 +290,12 @@ class TrainConfig:
     intra_topk_ratio: float = 0.2      # Intra-bag top 20%
     intra_bottomk_ratio: float = 0.2   # Intra-bag bottom 20%
 
+    # 任务选择
+    tasks: Optional[List[str]] = None      # None = 所有注册任务
+
     # 数据加载优化
-    use_preprocessed_frames: bool = True   # 使用预处理帧 (5.8x faster)
-    num_workers: int = 8                   # 多线程加载
+    use_preprocessed_frames: bool = False  # 默认：视频解码模式（PyAV）
+    num_workers: int = 8                   # 多线程加载（两种模式均支持）
 
     # 端到端评估配置
     enable_e2e_eval: bool = True
@@ -346,32 +357,33 @@ class TrainConfig:
 
 ---
 
-## 🚄 预处理帧模式（5.8x速度提升）
+## 🚄 数据加载模式
 
-### 性能对比
+### 视频解码模式（默认）
 
-| 模式 | 每样本耗时 | num_workers | 加速比 |
-|------|----------|-------------|--------|
-| 视频解码模式 | ~15s | 0 (必须) | 1x (基线) |
-| 预处理帧模式 | ~2.6s | 16 | **5.8x** |
+使用 **PyAV**（CPU-based，线程安全，零 GPU 显存占用）：
+- 支持 `num_workers > 0` 多线程加载
+- 自动处理视频元数据和帧偏移
+- 适用于所有任务（ego、plotQA 等）
 
-### 快速启用
-
-**1. 验证预处理帧存在**:
 ```bash
-ls /jiangwenjia/LongVideo/DatasetCreate1/output/video_frames/
+python train.py --tasks ego plotQA  # 默认即视频解码
 ```
 
-**2. 修改配置** (config.py):
-```python
-use_preprocessed_frames: bool = True
-preprocessed_frames_root: str = "/jiangwenjia/LongVideo/DatasetCreate1/output/video_frames"
-num_workers: int = 16
+### 预处理帧模式（可选，更快）
+
+预先提取 JPG 帧到磁盘，加载更快：
+- 仅 ego 任务已提取（plotQA 帧尚未提取）
+- `PreprocessedFramesDataset` 会自动过滤没有预处理帧的样本，不会崩溃
+
+```bash
+python train.py --tasks ego --use_preprocessed_frames
 ```
 
-**3. 运行训练**:
+或在 `run_train.sh` 中（当前已配置）：
 ```bash
-python train.py --experiment_name my_fast_training
+TASKS="ego plotQA"
+--use_preprocessed_frames  # 有帧的样本正常加载，无帧的自动跳过
 ```
 
 ### 预处理帧目录结构
@@ -575,8 +587,12 @@ python train.py \
     --num_epochs 20 \
     --learning_rate 3e-5 \
     --num_trainable_layers 3 \
+    --tasks ego plotQA \
     --experiment_name scout_v1 \
     --use_wandb
+
+# 使用预处理帧（更快，仅 ego 可用）
+python train.py --tasks ego --use_preprocessed_frames --use_wandb
 ```
 
 ### `overfit_test.py`
@@ -586,6 +602,7 @@ python overfit_test.py \
     --num_samples 10 \
     --num_epochs 100 \
     --e2e_eval_interval 20 \
+    --tasks ego plotQA \
     --use_wandb
 ```
 
@@ -739,8 +756,7 @@ frames = result["frames"]       # 帧图像（PIL格式）
 |----|------|------|
 | PyTorch | 2.3.0 (CUDA 12.4) | 深度学习框架 |
 | Transformers | 4.57.3 | SigLIP2/Qwen2.5-VL |
-| decord | - | GPU视频解码 |
-| opencv-python | 4.9.0 | 视频处理 |
+| av (PyAV) | - | 视频解码（CPU-based，线程安全） |
 | scipy | - | Peak detection |
 | scikit-learn | 1.2.0 | 评估指标 |
 | wandb | - | 实验跟踪（可选） |
@@ -772,4 +788,4 @@ frames = result["frames"]       # 帧图像（PIL格式）
 - ✅ DDP多GPU训练：已验证稳定性
 - ✅ MLVU基准评测：完整pipeline
 
-**最后更新**: 2026-01-29 (v1.3 - 添加MLVU评测，修复DDP同步问题)
+**最后更新**: 2026-03-06 (v1.4 - 多任务训练支持，视频解码迁移至PyAV)

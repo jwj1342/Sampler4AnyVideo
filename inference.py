@@ -15,7 +15,6 @@ os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 import argparse
 import torch
 import numpy as np
-import cv2
 from PIL import Image
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
@@ -262,9 +261,7 @@ def save_frames(
         filename = f"{prefix}_{i:02d}_idx{idx:06d}_score{score:.3f}.jpg"
         filepath = os.path.join(output_dir, filename)
 
-        # Convert RGB to BGR for cv2
-        frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-        cv2.imwrite(filepath, frame_bgr)
+        Image.fromarray(frame).save(filepath)
 
     print(f"Saved {len(frames)} frames to: {output_dir}")
 

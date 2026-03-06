@@ -26,7 +26,8 @@ python overfit_test.py \
     --e2e_eval_interval 5 \
     --batch_size 8 \
     --learning_rate 5e-5 \
-    --use_wandb
+    --use_wandb \
+    --tasks ego plotQA
 
 # Usage:
 # bash run_overfit_test.sh

@@ -17,15 +17,13 @@ Key improvements:
 
 import os
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
-# Increase decord EOF retry limit to handle problematic video files
-os.environ["DECORD_EOF_RETRY_MAX"] = "40960"  # 4x default (10240)
 
 import warnings
 warnings.filterwarnings("ignore")
 
 import json
 import torch
-import cv2
+import av
 import numpy as np
 from PIL import Image
 from typing import Dict, List, Optional, Tuple, Any
@@ -34,7 +32,6 @@ from tqdm import tqdm
 import re
 from scipy.signal import find_peaks
 from scipy.ndimage import maximum_filter1d
-from decord import VideoReader, cpu, gpu
 import matplotlib
 matplotlib.use('Agg')  # Non-interactive backend
 import matplotlib.pyplot as plt
@@ -436,78 +433,99 @@ class EndToEndEvaluator:
 
     def extract_frames_at_fps(self, video_path: str) -> Tuple[List[Image.Image], List[int], float]:
         """
-        Extract frames at target FPS (default 1fps) using batch decoding.
+        Extract frames at target FPS (default 1fps) using PyAV seek.
 
         Returns:
             frames: List of PIL Images
             offsets: List of frame indices in original video
             video_fps: Original video FPS
         """
-        # Use decord with batch extraction (faster than OpenCV sequential reading)
-        # Note: Try GPU first, fallback to CPU if not available
-        try:
-            vr = VideoReader(video_path, ctx=gpu(0))
-        except:
-            vr = VideoReader(video_path, ctx=cpu(0))
+        container = av.open(video_path)
+        stream = container.streams.video[0]
+        video_fps = float(stream.average_rate) if stream.average_rate else 30.0
+        time_base = stream.time_base
 
-        video_fps = vr.get_avg_fps()
-        total_frames = len(vr)
+        # Get total frames
+        total_frames = stream.frames
+        if not total_frames and stream.duration and time_base:
+            total_frames = int(float(stream.duration * time_base) * video_fps)
+        if not total_frames:
+            # Fallback: decode all to count
+            total_frames = 0
+            for _ in container.decode(stream):
+                total_frames += 1
+            container.close()
+            container = av.open(video_path)
+            stream = container.streams.video[0]
+            time_base = stream.time_base
 
         # Calculate sample interval for target FPS
         sample_interval = max(1, int(video_fps / self.target_fps))
         offsets = list(range(0, total_frames, sample_interval))
 
-        # Extract frames in batch (much faster than one-by-one)
-        try:
-            frame_arrays = vr.get_batch(offsets).asnumpy()  # [N, H, W, C] in RGB
-            frames = [Image.fromarray(frame) for frame in frame_arrays]
-        except:
-            # Fallback to sequential if batch fails
-            frames = []
-            for offset in offsets:
-                try:
-                    frame = vr[offset].asnumpy()
-                    frames.append(Image.fromarray(frame))
-                except:
-                    if frames:
-                        frames.append(frames[-1].copy())
+        # Extract frames using seek
+        frames = []
+        valid_offsets = []
+        for offset in offsets:
+            try:
+                target_sec = offset / video_fps
+                ts = int(target_sec / time_base)
+                container.seek(ts, stream=stream)
+                for frame in container.decode(stream):
+                    frames.append(frame.to_image())  # Direct PIL Image
+                    valid_offsets.append(offset)
+                    break
+            except Exception:
+                if frames:
+                    frames.append(frames[-1].copy())
+                    valid_offsets.append(offset)
 
-        return frames, offsets[:len(frames)], video_fps
+        container.close()
+        return frames, valid_offsets, video_fps
 
     def extract_frames_by_indices(self, video_path: str, frame_indices: List[int]) -> List[Image.Image]:
-        """Extract specific frames by indices using batch decoding."""
-        # Use decord with batch extraction (faster than OpenCV sequential reading)
-        # Note: Try GPU first, fallback to CPU if not available
-        try:
-            vr = VideoReader(video_path, ctx=gpu(0))
-        except:
-            vr = VideoReader(video_path, ctx=cpu(0))
+        """Extract specific frames by indices using PyAV seek."""
+        container = av.open(video_path)
+        stream = container.streams.video[0]
+        video_fps = float(stream.average_rate) if stream.average_rate else 30.0
+        time_base = stream.time_base
 
-        # Batch extraction (much faster than sequential)
-        try:
-            frame_arrays = vr.get_batch(frame_indices).asnumpy()  # [N, H, W, C] in RGB
-            frames = [Image.fromarray(frame) for frame in frame_arrays]
-        except:
-            # Fallback to sequential if batch fails
-            frames = []
-            for idx in frame_indices:
-                try:
-                    frame = vr[idx].asnumpy()
-                    frames.append(Image.fromarray(frame))
-                except:
-                    if frames:
-                        frames.append(frames[-1].copy())
-                    else:
-                        frames.append(Image.new('RGB', (224, 224), color='black'))
+        # Sort indices for efficient sequential seeking, track original order
+        indexed_pairs = sorted(enumerate(frame_indices), key=lambda x: x[1])
+        result = [None] * len(frame_indices)
 
-        return frames
+        last_frame = None
+        for orig_idx, frame_idx in indexed_pairs:
+            try:
+                target_sec = frame_idx / video_fps
+                ts = int(target_sec / time_base)
+                container.seek(ts, stream=stream)
+                for frame in container.decode(stream):
+                    pil_img = frame.to_image()
+                    result[orig_idx] = pil_img
+                    last_frame = pil_img
+                    break
+            except Exception:
+                pass
+
+        container.close()
+
+        # Fill any missing frames with fallback
+        for i in range(len(result)):
+            if result[i] is None:
+                if last_frame is not None:
+                    result[i] = last_frame.copy()
+                else:
+                    result[i] = Image.new('RGB', (224, 224), color='black')
+
+        return result
 
     @torch.no_grad()
     def score_frames_with_scout(
         self,
         frames: List[Image.Image],
         query: str,
-        max_batch_frames: int = 64,
+        max_batch_frames: int = 512,
     ) -> np.ndarray:
         """
         Score frames using ScoutSampler with batch processing to avoid OOM.
@@ -717,7 +735,7 @@ class EndToEndEvaluator:
                 }
 
             # Step 2: Score frames with ScoutSampler
-            scores = self.score_frames_with_scout(frames, question)
+            scores = self.score_frames_with_scout(frames, question, max_batch_frames=512)
 
             # Step 3: Select frames using bucket strategy
             selected_offsets, selected_indices, selected_scores = select_frames_by_buckets(

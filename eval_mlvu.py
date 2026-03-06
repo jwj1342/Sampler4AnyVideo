@@ -29,7 +29,6 @@ Usage:
 
 import os
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
-os.environ["DECORD_EOF_RETRY_MAX"] = "40960"
 
 import sys
 import argparse
@@ -449,11 +448,14 @@ def main():
             tasks=args.tasks,
         )
     elif args.dataset == "mlvu_test":
-        if args.tasks is not None:
-            print("Warning: --tasks argument is ignored for mlvu_test dataset")
         dataset = MLVUTestDataset(
             max_samples=args.max_samples,
         )
+        # Filter by tasks if specified
+        if args.tasks is not None:
+            original_size = len(dataset.data_list)
+            dataset.data_list = [s for s in dataset.data_list if s['task_type'] in args.tasks]
+            print(f"Filtered dataset: {len(dataset.data_list)}/{original_size} samples (tasks: {args.tasks})")
     else:
         raise ValueError(f"Unknown dataset: {args.dataset}")
 

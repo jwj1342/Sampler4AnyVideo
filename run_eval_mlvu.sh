@@ -8,7 +8,6 @@ cd /jiangwenjia/LongVideo/TrainSampler1
 export CUDA_VISIBLE_DEVICES=0,1
 export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
 export TOKENIZERS_PARALLELISM=false
-export DECORD_EOF_RETRY_MAX=40960
 
 # Configuration
 CHECKPOINT_PATH="outputs/full_train_20260129_033717/epoch_2.pt"  # Path to checkpoint

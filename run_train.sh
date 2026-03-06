@@ -17,9 +17,10 @@ export NCCL_DEBUG=WARN    # Enable NCCL warnings for debugging
 NPROC_PER_NODE=2   # Number of GPUs (set to 1 for single GPU)
 BATCH_SIZE=24      # Per-GPU batch size (increased from 16)
 GRAD_ACCUM=2       # Gradient accumulation steps
-NUM_EPOCHS=30      # Total training epochs
+NUM_EPOCHS=5       # Total training epochs
 LEARNING_RATE=3e-5 # Learning rate
 NUM_WORKERS=4      # Data loader workers (reduced from 8 to avoid NCCL timeout)
+TASKS="ego plotQA"  # Training tasks (space-separated, from TASK_REGISTRY in config.py)
 
 # Checkpoint configuration
 LOG_INTERVAL=10    # Log every N steps
@@ -41,6 +42,7 @@ echo "Effective batch size: $EFFECTIVE_BATCH"
 echo "Epochs: $NUM_EPOCHS"
 echo "Learning rate: $LEARNING_RATE"
 echo "Workers: $NUM_WORKERS"
+echo "Tasks: $TASKS"
 echo "Experiment: $EXPERIMENT_NAME"
 echo "Save interval: every $SAVE_INTERVAL steps"
 echo "Validation: DISABLED (using 100% data for training)"
@@ -69,6 +71,8 @@ python -m torch.distributed.run \
     --max_frames 16 \
     --log_interval $LOG_INTERVAL \
     --save_interval $SAVE_INTERVAL \
+    --tasks $TASKS \
+    --use_preprocessed_frames \
     --no_e2e_eval \
     --no_mixed_precision \
     --use_wandb
